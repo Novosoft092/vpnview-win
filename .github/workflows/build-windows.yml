@@ -1,0 +1,39 @@
+name: Build VPNView.exe
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install build tools
+        run: python -m pip install --upgrade pip pyinstaller mitmproxy
+
+      - name: Build one-file exe
+        run: >
+          pyinstaller --noconfirm --onefile --windowed --name VPNView
+          --collect-all mitmproxy --collect-all mitmproxy_rs
+          --collect-submodules vpnview
+          VPNView.py
+
+      - name: Self-test the built exe (both modes, no system changes)
+        shell: pwsh
+        run: |
+          $p = Start-Process -FilePath dist\VPNView.exe -ArgumentList '--selftest', "$PWD\selftest.txt" -Wait -PassThru
+          Get-Content selftest.txt
+          if ($p.ExitCode -ne 0) { Write-Error "self-test failed"; exit 1 }
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: VPNView-windows
+          path: |
+            dist/VPNView.exe
+            selftest.txt

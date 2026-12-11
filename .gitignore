@@ -1,0 +1,11 @@
+# never commit captured traffic or certificates
+logs/
+*.jsonl
+*.pem
+*.p12
+*.cer
+selftest.txt
+build/
+dist/
+*.spec
+__pycache__/

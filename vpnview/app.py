@@ -163,6 +163,8 @@ class App:
             self.msg("showerror", APP, "Could not start:\n%s" % e)
             return False
         log.info("%s listening on %s", engine.name, ADDR)
+        if isinstance(engine, engines.FullEngine):
+            log.info("upstream trust: mitmproxy list + %s Windows certificates", engine.windows_cas)
         return True
 
     def set_proxy(self):
@@ -304,12 +306,13 @@ class App:
                             % (winsys.describe(), LOGS, len(self.records)))
             self.polls += 1
             if self.engine and self.polls % 30 == 0:          # every ~30 s while recording
-                path = META_LOG if isinstance(self.engine, engines.MetadataEngine) else FULL_LOG
+                meta = isinstance(self.engine, engines.MetadataEngine)
+                path = META_LOG if meta else FULL_LOG
                 from . import proxy
-                log.info("activity: %s | proxy %s | log %d bytes | rows shown %d | connections %s",
+                log.info("activity: %s | proxy %s | log %d bytes | rows shown %d%s",
                          self.engine.name, winsys.describe(),
-                         os.path.getsize(path) if os.path.exists(path) else -1,
-                         len(self.records), proxy.STATS)
+                         os.path.getsize(path) if os.path.exists(path) else -1, len(self.records),
+                         (" | connections %s" % proxy.STATS) if meta else "")
         except Exception as e:                                    # noqa: BLE001
             log.exception("viewer error")
             self.sub.config(text="viewer error: %r" % e)
@@ -410,6 +413,7 @@ def selftest(out_path):
           (recs[0].get("url") if recs else "no records"))
     if sys.platform == "win32":
         check("certificate serial readable", bool(winsys.cert_serial(os.path.join(conf, "mitmproxy-ca-cert.pem"))))
+        check("Windows certificates added to upstream trust", (f.windows_cas or 0) > 20, "%s certs" % f.windows_cas)
 
     dpath = os.path.join(tmp, "diag.log")
     diag.setup(dpath, __version__)

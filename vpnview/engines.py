@@ -55,6 +55,33 @@ class MetadataEngine:
             self.thread.join(5)
 
 
+def build_upstream_ca_bundle(path):
+    """certifi's list + every certificate Windows trusts (Root) or has cached (CA:
+    intermediates). Windows fetches missing intermediates itself; OpenSSL does not,
+    so without this some sites fail with 'unable to get local issuer certificate'.
+    Returns the number of Windows certificates added (0 on other systems)."""
+    import ssl
+    import certifi
+    parts = [open(certifi.where(), encoding="ascii", errors="ignore").read()]
+    seen, added = set(), 0
+    if hasattr(ssl, "enum_certificates"):
+        for store in ("ROOT", "CA"):
+            try:
+                items = ssl.enum_certificates(store)
+            except OSError:
+                continue
+            for der, enc, _trust in items:
+                if enc != "x509_asn" or der in seen:
+                    continue
+                seen.add(der)
+                parts.append(ssl.DER_cert_to_PEM_cert(der))
+                added += 1
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="ascii") as f:
+        f.write("\n".join(parts))
+    return added
+
+
 class FullEngine:
     """mitmproxy, in-process: decrypts HTTPS (needs its CA trusted) and logs everything."""
     name = "FULL view (decrypting)"
@@ -65,6 +92,7 @@ class FullEngine:
         self.master = None
         self.thread = None
         self.error = None
+        self.windows_cas = None
 
     def _run(self):
         try:
@@ -73,8 +101,10 @@ class FullEngine:
             from .full_log import FullLog
 
             async def main():
+                bundle = os.path.join(self.confdir, "upstream-trusted-cas.pem")
+                self.windows_cas = build_upstream_ca_bundle(bundle)
                 opts = options.Options(listen_host=self.host, listen_port=self.port,
-                                       confdir=self.confdir)
+                                       confdir=self.confdir, ssl_verify_upstream_trusted_ca=bundle)
                 self.master = DumpMaster(opts, with_termlog=False, with_dumper=False)
                 self.master.addons.add(FullLog(self.log_path))
                 self.loop = asyncio.get_running_loop()

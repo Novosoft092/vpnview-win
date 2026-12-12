@@ -36,6 +36,9 @@ IDLE_TIMEOUT = 300            # close a tunnel after this long with no traffic
 BUF = 64 * 1024
 
 _log_lock = threading.Lock()
+# Counters only (no hosts), read by the app's error log to show the proxy is busy.
+STATS = {"opened": 0, "closed": 0, "errors": 0}
+_conn_seq = [0]
 
 
 # --------------------------------------------------------------------------------------
@@ -330,7 +333,7 @@ def base_record(client_addr, t0):
     }
 
 
-def handle_connect(client, target, rec, t0):
+def handle_connect(client, target, rec, t0, on_open=None):
     host, port = split_hostport(target, 443)
     rec.update(method="CONNECT", dest_host=host, dest_port=port, visible="metadata_only")
     # These are what a tunnel operator CANNOT see. Logged explicitly as null + reason.
@@ -384,6 +387,8 @@ def handle_connect(client, target, rec, t0):
                 hello["done"] = True
             if hello["done"]:
                 hello["buf"] = b""
+                if on_open:
+                    on_open()
 
         Relay(client, upstream, rec, on_client_bytes=peek_client_hello).run(t_ref)
     finally:
@@ -460,6 +465,18 @@ def handle_http(client, method, uri, version, header_lines, body_start, rec):
 def handle_client(client, addr, log_path):
     t0 = time.time()
     rec = base_record(addr, t0)
+    with _log_lock:
+        _conn_seq[0] += 1
+        rec["conn_id"] = "%d-%d" % (int(t0), _conn_seq[0])
+        STATS["opened"] += 1
+
+    def on_open():
+        # an interim copy so the viewer shows the tunnel while it is still open;
+        # the final record (same conn_id, event "close") replaces it
+        try:
+            write_log(log_path, dict(rec, event="open"))
+        except Exception:                                             # noqa: BLE001
+            traceback.print_exc()
     try:
         client.settimeout(30)
         head, rest = read_head(client)
@@ -471,7 +488,7 @@ def handle_client(client, addr, log_path):
             raise ValueError("bad request line: %r" % lines[0][:200])
         method = method.upper()
         if method == "CONNECT":
-            handle_connect(client, target, rec, t0)
+            handle_connect(client, target, rec, t0, on_open)
         else:
             handle_http(client, method, target, version, lines[1:], rest, rec)
     except EmptyConnection:
@@ -486,6 +503,11 @@ def handle_client(client, addr, log_path):
         t1 = time.time()
         rec["ts_end"] = iso(t1)
         rec["duration_ms"] = round((t1 - t0) * 1000, 1)
+        rec["event"] = "close"
+        with _log_lock:
+            STATS["closed"] += 1
+            if rec.get("error"):
+                STATS["errors"] += 1
         try:
             if not rec.pop("skip", False):
                 write_log(log_path, rec)

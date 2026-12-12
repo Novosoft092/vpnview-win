@@ -37,6 +37,8 @@ class App:
         self.engine = None
         self.full_used = False
         self.records = []
+        self.conn_index = {}      # conn_id -> position in self.records
+        self.polls = 0
 
         self.root = tk.Tk()
         self.root.title("%s %s" % (APP, __version__))
@@ -260,6 +262,7 @@ class App:
         self.rebuild_table()
 
     def rebuild_table(self):
+        self.conn_index = {r["conn_id"]: i for i, r in enumerate(self.records) if r.get("conn_id")}
         self.table.delete(*self.table.get_children())
         for i, r in enumerate(self.records):
             self._add_row(i, r)
@@ -273,6 +276,18 @@ class App:
     def poll(self):
         try:
             new = self.tail.read_new()
+            fresh = []
+            for r in new:                 # a connection's "close" record replaces its "open" one
+                i = self.conn_index.get(r.get("conn_id"))
+                if i is not None:
+                    self.records[i] = r
+                    if self.table.exists(str(i)):
+                        self.table.item(str(i), values=(i + 1,) + records.row(r))
+                else:
+                    if r.get("conn_id"):
+                        self.conn_index[r["conn_id"]] = len(self.records) + len(fresh)
+                    fresh.append(r)
+            new = fresh
             if new:
                 at_bottom = self.table.yview()[1] > 0.98
                 start = len(self.records)
@@ -287,6 +302,14 @@ class App:
                     self.table.see(self.table.get_children()[-1])
             self.sub.config(text="System proxy: %s     Logs: %s     Shown: %d"
                             % (winsys.describe(), LOGS, len(self.records)))
+            self.polls += 1
+            if self.engine and self.polls % 30 == 0:          # every ~30 s while recording
+                path = META_LOG if isinstance(self.engine, engines.MetadataEngine) else FULL_LOG
+                from . import proxy
+                log.info("activity: %s | proxy %s | log %d bytes | rows shown %d | connections %s",
+                         self.engine.name, winsys.describe(),
+                         os.path.getsize(path) if os.path.exists(path) else -1,
+                         len(self.records), proxy.STATS)
         except Exception as e:                                    # noqa: BLE001
             log.exception("viewer error")
             self.sub.config(text="viewer error: %r" % e)
@@ -360,6 +383,10 @@ def selftest(out_path):
     tls = [r for r in recs if r.get("method") == "CONNECT"]
     check("TLS record has SNI, no path", tls and tls[0].get("sni") == "example.com"
           and tls[0].get("url_path") is None and "secret" not in json.dumps(tls[0]), json.dumps(tls[:1])[:300])
+    opens = [r for r in tls if r.get("event") == "open"]
+    closes = [r for r in tls if r.get("event") == "close"]
+    check("open connection logged before it closes", opens and closes and opens[0]["conn_id"] == closes[0]["conn_id"]
+          and recs.index(opens[0]) < recs.index(closes[0]), "%d open / %d close" % (len(opens), len(closes)))
     plain = [r for r in recs if r.get("visible") == "full_plaintext"]
     check("HTTP record has headers", plain and plain[0].get("request_headers"))
 

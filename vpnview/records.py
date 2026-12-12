@@ -45,7 +45,7 @@ def row(r):
     t = (r.get("ts_start") or "")[11:19]
     host = r.get("dest_host") or ""
     if r.get("visible") == "metadata_only":
-        status = "TLS (hidden)"
+        status = "TLS open" if r.get("event") == "open" else "TLS (hidden)"
         what = "SNI=%s  %s" % (r.get("sni"), r.get("tls_version") or "")
     else:
         status = (r.get("response_status") or ("ERR" if r.get("error") else "")).split(" ")[0]

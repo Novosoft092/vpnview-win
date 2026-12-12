@@ -196,7 +196,12 @@ def read_head(sock, initial=b""):
     while b"\r\n\r\n" not in buf:
         if len(buf) > MAX_HEAD:
             raise ValueError("HTTP head too large")
-        chunk = sock.recv(BUF)
+        try:
+            chunk = sock.recv(BUF)
+        except OSError:                 # timeout/reset before any request: an idle spare socket
+            if not buf:
+                raise EmptyConnection()
+            raise
         if not chunk:
             break
         buf += chunk
@@ -493,6 +498,8 @@ def handle_client(client, addr, log_path):
             handle_http(client, method, target, version, lines[1:], rest, rec)
     except EmptyConnection:
         rec["skip"] = True
+        with _log_lock:
+            STATS["opened"] -= 1        # not a real connection
     except Exception as e:                                            # noqa: BLE001
         rec.setdefault("error", "%s: %s" % (type(e).__name__, e))
     finally:
@@ -505,7 +512,7 @@ def handle_client(client, addr, log_path):
         rec["duration_ms"] = round((t1 - t0) * 1000, 1)
         rec["event"] = "close"
         with _log_lock:
-            STATS["closed"] += 1
+            STATS["closed"] += 0 if rec.get("skip") else 1
             if rec.get("error"):
                 STATS["errors"] += 1
         try:

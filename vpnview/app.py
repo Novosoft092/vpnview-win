@@ -11,7 +11,8 @@ import subprocess
 import sys
 import threading
 
-from . import engines, records, winsys
+from . import __version__, diag, engines, records, winsys
+from .diag import log
 
 APP = "VPNView"
 HOST, PORT = "127.0.0.1", 8899
@@ -24,6 +25,7 @@ CONFDIR = os.path.join(BASE, "certificate")
 CA_PEM = os.path.join(CONFDIR, "mitmproxy-ca-cert.pem")
 CA_CER = os.path.join(CONFDIR, "mitmproxy-ca-cert.cer")
 STATE = os.path.join(BASE, "proxy_state.json")
+DIAG_LOG = os.path.join(BASE, "vpnview_errors.log")
 MAX_ROWS = 5000
 
 
@@ -37,7 +39,8 @@ class App:
         self.records = []
 
         self.root = tk.Tk()
-        self.root.title(APP)
+        self.root.title("%s %s" % (APP, __version__))
+        self.root.report_callback_exception = self.on_error
         self.root.geometry("1250x780")
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
 
@@ -60,6 +63,7 @@ class App:
         ttk.Button(bar, text="Open logs folder", command=self.open_logs).pack(side="left", padx=(0, 6))
         ttk.Button(bar, text="Delete logs", command=self.delete_logs).pack(side="left", padx=(0, 6))
         ttk.Button(bar, text="Remove certificate", command=self.remove_cert).pack(side="left", padx=(0, 6))
+        ttk.Button(bar, text="Error log", command=self.open_diag).pack(side="left", padx=(0, 6))
 
         show = ttk.Frame(self.root, padding=(8, 6))
         show.pack(fill="x")
@@ -111,6 +115,15 @@ class App:
         from tkinter import messagebox
         return getattr(messagebox, kind)(title, text, parent=self.root)
 
+    def on_error(self, t, v, tb):
+        log.error("error in window action", exc_info=(t, v, tb))
+        self.msg("showerror", APP, "Something went wrong:\n%s\n\nDetails were saved to:\n%s\n"
+                                   "(button: Error log)" % (v, DIAG_LOG))
+
+    def open_diag(self):
+        log.info("user opened the error log")
+        os.startfile(DIAG_LOG)                                    # noqa: S606 (Windows only)
+
     def set_status(self):
         if self.engine is None:
             self.status.config(text="●  OFF - not recording. Your normal proxy settings are in place.", fg="#666")
@@ -127,28 +140,38 @@ class App:
 
     def recover_after_crash(self):
         if os.path.exists(STATE):
+            log.warning("previous run did not close cleanly; restoring proxy")
             winsys.restore_proxy(STATE, ADDR)
+            log.info("proxy now: %s", winsys.describe())
             self.msg("showinfo", APP, "VPNView did not close cleanly last time.\n"
                                        "Your previous proxy settings have been restored.")
 
     # ------------------------------------------------------------------ start/stop
     def _start(self, engine):
+        log.info("starting %s", engine.name)
         if not engines.port_free(HOST, PORT):
+            log.error("port %d already in use", PORT)
             self.msg("showerror", APP, "Port %d is already in use. Is another copy of VPNView running?" % PORT)
             return False
         try:
             engine.start()
         except Exception as e:                                  # noqa: BLE001
+            log.exception("engine failed to start")
             engine.stop()
             self.msg("showerror", APP, "Could not start:\n%s" % e)
             return False
+        log.info("%s listening on %s", engine.name, ADDR)
         return True
+
+    def set_proxy(self):
+        winsys.enable_proxy(ADDR, STATE)
+        log.info("system proxy set: %s", winsys.describe())
 
     def start_meta(self):
         eng = engines.MetadataEngine(HOST, PORT, META_LOG)
         if not self._start(eng):
             return
-        winsys.enable_proxy(ADDR, STATE)
+        self.set_proxy()
         self.engine = eng
         self.which.set("meta")
         self.switch_log()
@@ -167,17 +190,21 @@ class App:
                       "Firefox uses its own certificate store and will show errors.\n\n"
                       "Continue?" % CONFDIR)
         if not ok:
+            log.info("user cancelled Full view")
             return
         eng = engines.FullEngine(HOST, PORT, FULL_LOG, CONFDIR)
         if not self._start(eng):
             return
         if not winsys.ca_is_trusted(CA_PEM):
+            log.info("asking Windows to trust the certificate")
             accepted, out = winsys.trust_ca(CA_CER)
+            log.info("certutil addstore: accepted=%s trusted=%s output: %s",
+                     accepted, winsys.ca_is_trusted(CA_PEM), out.strip()[-800:])
             if not accepted or not winsys.ca_is_trusted(CA_PEM):
                 eng.stop()
                 self.msg("showwarning", APP, "The certificate was not trusted, so Full view was not started.\n\n" + out[-500:])
                 return
-        winsys.enable_proxy(ADDR, STATE)
+        self.set_proxy()
         self.engine = eng
         self.full_used = True
         self.which.set("full")
@@ -186,7 +213,9 @@ class App:
 
     def stop(self, ask_cert=True):
         # proxy settings first, so browsing never points at a stopped proxy
+        log.info("stop pressed")
         winsys.restore_proxy(STATE, ADDR)
+        log.info("proxy restored: %s", winsys.describe())
         if self.engine:
             eng, self.engine = self.engine, None
             threading.Thread(target=eng.stop, daemon=True).start()
@@ -200,11 +229,13 @@ class App:
             self.stop(ask_cert=True)
         else:
             winsys.restore_proxy(STATE, ADDR)
+        log.info("window closed")
         self.root.destroy()
 
     # ------------------------------------------------------------------ certificate & logs
     def remove_cert(self):
         ok, out = winsys.untrust_ca(CA_PEM)
+        log.info("certificate removal: ok=%s output: %s", ok, out.strip()[-800:])
         if ok:
             self.msg("showinfo", APP, "VPNView's certificate is no longer trusted by Windows.")
         else:
@@ -257,6 +288,7 @@ class App:
             self.sub.config(text="System proxy: %s     Logs: %s     Shown: %d"
                             % (winsys.describe(), LOGS, len(self.records)))
         except Exception as e:                                    # noqa: BLE001
+            log.exception("viewer error")
             self.sub.config(text="viewer error: %r" % e)
         self.root.after(1000, self.poll)
 
@@ -352,6 +384,12 @@ def selftest(out_path):
     if sys.platform == "win32":
         check("certificate serial readable", bool(winsys.cert_serial(os.path.join(conf, "mitmproxy-ca-cert.pem"))))
 
+    dpath = os.path.join(tmp, "diag.log")
+    diag.setup(dpath, __version__)
+    log.info("selftest diag line")
+    logging_ok = os.path.exists(dpath) and "selftest diag line" in open(dpath, encoding="utf-8").read()
+    check("error log file written", logging_ok)
+
     lines.append("RESULT: %s" % ("OK" if ok else "FAILED"))
     with open(out_path, "w", encoding="utf-8") as fh:
         fh.write("\n".join(lines) + "\n")
@@ -365,5 +403,17 @@ def main():
     if sys.platform != "win32":
         print("VPNView's window is for Windows. On this OS use:  --selftest <outfile>")
         sys.exit(2)
+    diag.setup(DIAG_LOG, __version__)
+    log.info("initial proxy: %s", winsys.describe())
     atexit.register(lambda: os.path.exists(STATE) and winsys.restore_proxy(STATE, ADDR))
-    App().run()
+    try:
+        App().run()
+    except Exception as e:                                        # noqa: BLE001
+        log.critical("VPNView crashed", exc_info=True)
+        try:
+            import ctypes
+            ctypes.windll.user32.MessageBoxW(None, "VPNView crashed:\n%s\n\nDetails saved to:\n%s"
+                                             % (e, DIAG_LOG), APP, 0x10)
+        except Exception:                                         # noqa: BLE001
+            pass
+        raise
